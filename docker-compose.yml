@@ -102,7 +102,7 @@ services:
     depends_on:
       - postgresql
     healthcheck:
-      test: ["CMD-SHELL", "(curl -fsS http://127.0.0 || wget -qO- http://127.0.0) | grep -q '\"status\":\"UP\"' || exit 1"]
+      test: ["CMD-SHELL", "(curl -fsS http://127.0.0.1:9000/api/system/status || wget -qO- http://127.0.0.1:9000/api/system/status) | grep -q '\"status\":\"UP\"' || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
