@@ -1,0 +1,316 @@
+services:
+  # 1. PostgreSQL 16 Database (For JFrog Artifactory and sonarqube Backend)
+  postgresql:
+    image: releases-docker.jfrog.io/postgres:16.6-alpine
+    container_name: postgresql
+    restart: always
+    ports:
+      - "5432:5432"
+    networks:
+      - postgresql-network
+      - monitoring
+    environment:
+      - POSTGRES_USER=artifactory
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=artifactory
+      - PGDATA=/var/lib/postgresql/data
+    ulimits:
+      nofile:
+        soft: 32000
+        hard: 40000
+      nproc:
+        soft: 65535
+        hard: 65535
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "10"
+    volumes:
+      - /usr/local/bin/jfrog/artifactory/var/data/postgres/data:/var/lib/postgresql/data:rw
+      - /etc/localtime:/etc/localtime:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artifactory -d artifactory"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # 2. JFrog Artifactory Package Hub
+  artifactory:
+    image: releases-docker.jfrog.io/jfrog/artifactory-oss:7.117.29
+    container_name: artifactory
+    user: "artifactory"
+    restart: always
+    networks:
+      - postgresql-network
+    ports:
+      - "8081:8081"
+      - "8082:8082"
+    environment:
+      - JF_ROUTER_ENTRYPOINTS_EXTERNALPORT=8082
+      - JF_ARTIFACTORY_USER=artifactory
+      - RECOMMENDED_MAX_OPEN_FILES=32000
+      - MIN_MAX_OPEN_FILES=10000
+      - RECOMMENDED_MAX_OPEN_PROCESSES=1024
+      - JF_SHARED_RESTRICTEDMODE_ENABLED=true
+    ulimits:
+      nofile:
+        soft: 32000
+        hard: 40000
+      nproc:
+        soft: 65535
+        hard: 65535
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "10"
+    volumes:
+      - /usr/local/bin/jfrog/artifactory/var:/var/opt/jfrog/artifactory:rw
+      - /etc/localtime:/etc/localtime:ro
+    depends_on:
+      - postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8082/router/api/v1/system/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # 3. SonarQube Static Code Quality Analyzer (Fixed & Integrated)
+  sonarqube:
+    image: sonarqube:community
+    container_name: sonarqube
+    user: "sonarqube"
+    restart: unless-stopped
+    networks:
+      - postgresql-network
+    ports:
+      - "9000:9000"       # Opens port 9000 locally
+    environment:
+      - SONAR_JDBC_USERNAME=sonar
+      - SONAR_JDBC_PASSWORD=${SONAR_JDBC_PASSWORD}
+      - SONAR_JDBC_URL=jdbc:postgresql://postgresql:5432/sonar
+    tmpfs:
+      - /tmp:size=256M,mode=1777
+    volumes:
+      - daksh_sonarqube_data:/opt/sonarqube/data:rw
+      - daksh_sonarqube_extensions:/opt/sonarqube/extensions:rw
+      - daksh_sonarqube_logs:/opt/sonarqube/logs:rw
+      - daksh_sonarqube_temp:/opt/sonarqube/temp:rw
+    depends_on:
+      - postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "(curl -fsS http://127.0.0 || wget -qO- http://127.0.0) | grep -q '\"status\":\"UP\"' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  # 4. Graphite metrics
+  graphite:
+    image: graphiteapp/graphite-statsd
+    container_name: graphite
+    ports:
+      - "2003:2003"  # Carbon plaintext receiver
+      - "8070:80"    # Graphite Web UI
+    restart: unless-stopped
+    networks:
+      - monitoring
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0 || nc -z 127.0.0.1 2003"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # 5. Grafana Visual Dashboard
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    user: "472"
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    networks:
+      - postgresql-network
+      - monitoring
+    volumes:
+      - grafana-storage:/var/lib/grafana
+    depends_on:
+      - postgresql
+      - graphite
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # 6. Cloudflare Tunnel Service (Exposing Your Infrastructure Mesh)
+  cloudflare-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflare_tunnel
+    restart: unless-stopped
+    command: tunnel run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    networks:
+      - postgresql-network
+      - monitoring
+    depends_on:
+      - artifactory
+      - sonarqube
+      - grafana
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "0.0.0.0:20241", "ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # 7. Github self hosted runner
+  github-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    image: myoung34/github-runner:ubuntu-noble
+    container_name: github-runner
+    restart: unless-stopped
+    environment:
+      RUNNER_SCOPE: org
+      ORG_NAME: 404RecipeNotFound
+      RUNNER_NAME: sonarqube
+      LABELS: self-hosted,linux,x64,sonarqube
+      RUNNER_WORKDIR: /tmp/runner/work
+      ACCESS_TOKEN: ${GH_RUNNER_ACCESS_TOKEN:?Missing GitHub PAT}
+    networks:
+      - postgresql-network
+      - github-network
+    volumes:
+      - runner-work:/tmp/runner
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f Runner.Listener >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # 8. Beszel
+  beszel:
+    image: henrygd/beszel:latest
+    container_name: beszel
+    restart: unless-stopped
+    environment:
+      APP_URL: http://localhost:8095
+      SHARE_ALL_SYSTEMS: "true"
+    ports:
+      - 8095:8090
+    volumes:
+      - ./beszel_data:/beszel_data
+      - ./beszel_socket:/beszel_socket
+    healthcheck:
+      test: ['CMD', '/beszel', 'health', '--url', 'http://localhost:8090']
+      interval: 120s
+      start_period: 10s
+      timeout: 5s
+  # 9. Beszel Agent
+  beszel-agent:
+    image: henrygd/beszel-agent:latest
+    container_name: beszel-agent
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./beszel_agent_data:/var/lib/beszel-agent
+      - ./beszel_socket:/beszel_socket
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      LISTEN: /beszel_socket/beszel.sock
+      HUB_URL: http://localhost:8095
+      TOKEN: c32f-f76169883-f55f-91db04d998
+      KEY: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEeHRbxm8HeN6HTHi+aPFD6S9JqqN/nNLgNr2r8lztiB"
+    healthcheck:
+      test: ['CMD', '/agent', 'health']
+      interval: 120s
+
+  # 10. Frontend and Backend for Recipe website
+  com619-controller:
+    image: com619-controller:latest
+    container_name: com619-controller
+    ports:
+      - "6967:8080"
+    environment:
+      - 'JASYPT_ENCRYPTOR_PASSWORD=${JASYPT_ENCRYPTOR_PASSWORD}'
+      - 'APP_JWT_SECRET=${APP_JWT_SECRET}'
+      - 'APP_JWT_EXPIRATION=${APP_JWT_EXPIRATION}'
+    depends_on:
+      com619-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - 404-recipes-not-found
+      - monitoring
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8080' 2>/dev/null || curl -fsS http://localhost:8080/actuator/health >/dev/null 2>&1 || wget -q --spider http://localhost:8080/ >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  # 10. Database for Recipe website
+  com619-postgres:
+    image: 'postgres:16'
+    container_name: com619-postgres
+    environment:
+      - 'POSTGRES_DB=recipe'
+      - 'POSTGRES_PASSWORD=${COM619_POSTGRES_PASSWORD}'
+      - 'POSTGRES_USER=postgres'
+    ports:
+      - "5430:5432"
+    restart: unless-stopped
+    networks:
+      - github-network
+      - 404-recipes-not-found
+    volumes:
+      - com619-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d recipe"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+# Reconnects to all existing volume locations so data migrations are flawless!
+volumes:
+  grafana-storage:
+    external: true
+  daksh_postgresql:
+    external: true
+  sonar-db-data:
+    external: true
+    name: 1fe3ce188a0b6fc52b5d45b3074b99f744359597e0eb8d3e398618e613a74a66
+  daksh_sonarqube_data:
+    external: true
+  daksh_sonarqube_extensions:
+    external: true
+  daksh_sonarqube_logs:
+    external: true
+  daksh_sonarqube_temp:
+    external: true
+  runner-work:
+  postgres_data:
+  com619-postgres-data:
+    name: com619-postgres-data
+networks:
+  postgresql-network:
+    driver: bridge
+  monitoring:
+    name: monitoring
+    driver: bridge
+  github-network:
+    name: github-network
+    driver: bridge
+  404-recipes-not-found:
+    name: 404-recipes-not-found
