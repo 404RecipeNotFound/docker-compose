@@ -1,0 +1,19 @@
+FROM myoung34/github-runner:ubuntu-noble
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends maven \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mvn --version
+
+# Configure Maven settings
+RUN mkdir -p /root/.m2
+
+COPY settings.xml /root/.m2/settings.xml
+COPY settings.xml /etc/maven/settings.xml
+
+# Verify Maven installation and settings
+RUN mvn --version \
+    && test -f /root/.m2/settings.xml
